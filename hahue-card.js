@@ -15,7 +15,13 @@ class HAHueCard extends HTMLElement {
         this.config = config;
         this._scenes = (config.scenes ?? []).map(s => ({
             ...s,
-            trackIds: [this._trackedEntity(s.entity, s.actions), this._trackedEntity(s.auto_entity, s.auto_actions)].filter(Boolean)
+            // YAML 1.1 turns unquoted On/Off into booleans
+            name: s.name === false ? "Off" : s.name === true ? "On" : s.name,
+            trackIds: [
+                this._trackedEntity(s.entity, s.actions),
+                this._trackedEntity(s.auto_entity, s.auto_actions),
+                this._trackedEntity(s.manual_entity, s.manual_actions)
+            ].filter(Boolean)
         }));
         this._optimistic = null;
         this._built = false;
@@ -121,6 +127,8 @@ class HAHueCard extends HTMLElement {
                     display: flex;
                     background: rgba(0, 0, 0, 0.72);
                     color: #fff;
+                }
+                .pill.disabled {
                     cursor: default;
                 }
                 .pill.manual {
@@ -165,7 +173,7 @@ class HAHueCard extends HTMLElement {
                     color: var(--hahue-active-fg);
                 }
                 .chip:active,
-                .pill.manual:active {
+                .pill:not(.disabled):active {
                     transform: scale(0.96);
                 }
                 .warning {
@@ -253,6 +261,7 @@ class HAHueCard extends HTMLElement {
             root.getElementById("pill-icon").setAttribute("icon", mode === "auto" ? "mdi:motion-sensor" : "mdi:hand-back-right-outline");
             root.getElementById("pill-text").textContent = mode === "auto" ? "Auto" : "Manual";
         }
+        pill.classList.toggle("disabled", !this._pillTarget(light));
 
         // Active scene
         const active = isOn ? this._activeScene(light) : -1;
@@ -347,27 +356,40 @@ class HAHueCard extends HTMLElement {
 
     _pillTapped() {
         const light = this._hass.states[this.config.entity];
-        if (!light || this._autoMode(light) !== "manual" || this._scenes.length === 0) {
+        const target = light ? this._pillTarget(light) : null;
+        if (!target) {
             return;
         }
 
-        // Run the auto counterpart of the active scene, falling back to the first scene
+        this._haptic();
+        this._run(target.entity, target.actions);
+        this._optimistic = { index: target.index, until: Date.now() + HAHUE_OPTIMISTIC_MS };
+        this._update();
+    }
+
+    // What the pill runs: Auto -> active scene's manual counterpart, Manual -> its auto counterpart (or the scene itself)
+    _pillTarget(light) {
+        const mode = this._autoMode(light);
+        if (!mode || this._scenes.length === 0) {
+            return null;
+        }
+
         let index = this._activeScene(light);
         if (index < 0) {
             index = 0;
         }
 
         const s = this._scenes[index];
-        this._haptic();
 
-        if (s.auto_entity || s.auto_actions) {
-            this._run(s.auto_entity, s.auto_actions);
-        } else {
-            this._run(s.entity, s.actions);
+        if (mode === "auto") {
+            return s.manual_entity || s.manual_actions
+                ? { index, entity: s.manual_entity, actions: s.manual_actions }
+                : null;
         }
 
-        this._optimistic = { index, until: Date.now() + HAHUE_OPTIMISTIC_MS };
-        this._update();
+        return s.auto_entity || s.auto_actions
+            ? { index, entity: s.auto_entity, actions: s.auto_actions }
+            : { index, entity: s.entity, actions: s.actions };
     }
 
     _run(entityId, actions) {
