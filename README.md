@@ -32,7 +32,7 @@ type: custom:hahue-card
 entity: light.room_group
 ```
 
-Optional: `name`, `icon`, `auto` (`method`, `dynamics`, `brightness_threshold`) and `scenes` (`name`, `icon`, `entity` or `actions`, `auto_entity` or `auto_actions`, `manual_entity` or `manual_actions`).
+Optional: `name`, `icon`, `lights` (the room's individual lights, for the brightness slider), `auto` (`method`, `dynamics`, `brightness_threshold`) and `scenes` (`name`, `icon`, `entity` or `actions`, `auto_entity` or `auto_actions`, `manual_entity` or `manual_actions`).
 
 ## License
 

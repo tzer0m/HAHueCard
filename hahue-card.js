@@ -1,6 +1,7 @@
 const HAHUE_DEFAULT_COLOUR = [255, 196, 107];
 const HAHUE_SCENE_SLACK_MS = 15000;
 const HAHUE_OPTIMISTIC_MS = 5000;
+const HAHUE_SLIDER_THROTTLE_MS = 300;
 
 class HAHueCard extends HTMLElement {
     setConfig(config) {
@@ -97,6 +98,49 @@ class HAHueCard extends HTMLElement {
                     flex: 1;
                     min-width: 0;
                 }
+                .head.has-slider .text {
+                    flex: 0 1 auto;
+                }
+                .slider-wrap {
+                    display: none;
+                    flex: 1 1 80px;
+                    min-width: 60px;
+                }
+                .head.has-slider .slider-wrap {
+                    display: block;
+                }
+                input.slider {
+                    -webkit-appearance: none;
+                    appearance: none;
+                    display: block;
+                    width: 100%;
+                    height: 28px;
+                    margin: 0;
+                    border-radius: 999px;
+                    cursor: pointer;
+                    touch-action: pan-y;
+                    background: linear-gradient(to right,
+                        color-mix(in srgb, var(--hahue-fg) 55%, transparent) var(--pct, 0%),
+                        rgba(255, 255, 255, 0.3) var(--pct, 0%));
+                }
+                input.slider::-webkit-slider-thumb {
+                    -webkit-appearance: none;
+                    appearance: none;
+                    width: 4px;
+                    height: 16px;
+                    border-radius: 2px;
+                    background: var(--hahue-fg);
+                }
+                input.slider::-moz-range-thumb {
+                    width: 4px;
+                    height: 16px;
+                    border: none;
+                    border-radius: 2px;
+                    background: var(--hahue-fg);
+                }
+                input.slider:focus {
+                    outline: none;
+                }
                 .name {
                     font-size: 15px;
                     font-weight: 500;
@@ -189,6 +233,9 @@ class HAHueCard extends HTMLElement {
                         <div class="name" id="name"></div>
                         <div class="state" id="state"></div>
                     </div>
+                    <div class="slider-wrap">
+                        <input type="range" class="slider" id="slider" min="1" max="100" step="1" aria-label="Brightness">
+                    </div>
                     <button class="pill" id="pill">
                         <ha-icon id="pill-icon"></ha-icon>
                         <span id="pill-text"></span>
@@ -200,6 +247,22 @@ class HAHueCard extends HTMLElement {
 
         const card = this.shadowRoot.querySelector("ha-card");
         card.addEventListener("click", () => this._moreInfo());
+
+        const slider = this.shadowRoot.getElementById("slider");
+        slider.addEventListener("click", e => e.stopPropagation());
+        slider.addEventListener("input", e => {
+            e.stopPropagation();
+            this._dragging = true;
+            this._showSliderValue(parseInt(slider.value, 10));
+            this._queueBrightness(parseInt(slider.value, 10));
+        });
+        slider.addEventListener("change", e => {
+            e.stopPropagation();
+            const pct = parseInt(slider.value, 10);
+            this._dragging = false;
+            this._heldPct = { pct, until: Date.now() + HAHUE_OPTIMISTIC_MS };
+            this._sendBrightness(pct);
+        });
 
         this.shadowRoot.getElementById("pill").addEventListener("click", e => {
             e.stopPropagation();
@@ -236,6 +299,21 @@ class HAHueCard extends HTMLElement {
         root.getElementById("state").textContent = isOn
             ? (pct != null ? `On · ${pct}%` : "On")
             : light.state === "unavailable" ? "Unavailable" : "Off";
+
+        // Brightness slider (only shown when on and the room's lights are known)
+        const showSlider = isOn && this._roomLights(light).length > 0;
+        root.querySelector(".head").classList.toggle("has-slider", showSlider);
+        if (showSlider) {
+            const held = this._heldPct && Date.now() < this._heldPct.until ? this._heldPct.pct : null;
+            if (this._dragging) {
+                this._showSliderValue(parseInt(root.getElementById("slider").value, 10));
+            } else if (held != null) {
+                this._showSliderValue(held);
+            } else if (pct != null) {
+                root.getElementById("slider").value = Math.max(pct, 1);
+                root.getElementById("slider").style.setProperty("--pct", `${pct}%`);
+            }
+        }
 
         // Colour
         card.classList.toggle("on", isOn);
@@ -338,6 +416,64 @@ class HAHueCard extends HTMLElement {
         }
 
         return HAHUE_DEFAULT_COLOUR;
+    }
+
+    // ---------- Brightness ----------
+
+    // Individual lights in the room: config list, an HA light group's members, or the entity itself if it's a single light
+    _roomLights(light) {
+        if (Array.isArray(this.config.lights)) {
+            return this.config.lights;
+        }
+
+        const members = light.attributes.entity_id;
+        if (Array.isArray(members)) {
+            return members.filter(id => id.startsWith("light."));
+        }
+
+        if (light.attributes.is_hue_group) {
+            return [];
+        }
+
+        return [this.config.entity];
+    }
+
+    _showSliderValue(pct) {
+        const slider = this.shadowRoot.getElementById("slider");
+        slider.value = pct;
+        slider.style.setProperty("--pct", `${pct}%`);
+        this.shadowRoot.getElementById("state").textContent = `On · ${pct}%`;
+    }
+
+    // Throttle calls while dragging so the lights follow without flooding HA
+    _queueBrightness(pct) {
+        const now = Date.now();
+        clearTimeout(this._brightnessTimer);
+
+        if (!this._lastBrightnessSent || now - this._lastBrightnessSent > HAHUE_SLIDER_THROTTLE_MS) {
+            this._sendBrightness(pct);
+            return;
+        }
+
+        this._brightnessTimer = setTimeout(() => this._sendBrightness(pct), HAHUE_SLIDER_THROTTLE_MS);
+    }
+
+    // Only adjusts lights that are already on, so lights that are off stay off
+    _sendBrightness(pct) {
+        clearTimeout(this._brightnessTimer);
+        this._lastBrightnessSent = Date.now();
+
+        const light = this._hass.states[this.config.entity];
+        if (!light) {
+            return;
+        }
+
+        const on = this._roomLights(light).filter(id => this._hass.states[id]?.state === "on");
+        if (on.length === 0) {
+            return;
+        }
+
+        this._hass.callService("light", "turn_on", { brightness_pct: pct }, { entity_id: on });
     }
 
     // ---------- Actions ----------
